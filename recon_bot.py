@@ -1,12 +1,38 @@
-import imaplib, email, gzip, pandas as pd, smtplib, io, os, json, requests
+import imaplib, email, gzip, pandas as pd, smtplib, io, os, json, re, requests
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime
 
 # --- CONFIGURATION ---
-TRACKER_URL = "http://yourdailyvariances.free.nf/tracker.php" 
+TRACKER_URL = "http://yourdailyvariances.free.nf/tracker.php"
 
-def send_email_report(tran_date, ipai_total, pes_total, variance, variances):
+def normalize_meter(val):
+    s = str(val).strip()
+    if 'e+' in s.lower():
+        try:
+            s = f"{float(s):.0f}"
+        except ValueError:
+            pass
+    if '.' in s:
+        parts = s.split('.')
+        if parts[1] and int(parts[1]) > 0 and len(parts[0]) < 12:
+            s = parts[0] + parts[1]
+        else:
+            s = parts[0]
+    if len(s) in (10, 12) or (len(s) == 11 and s.startswith('12')):
+        if not s.startswith('0'):
+            s = '0' + s
+    return s
+
+def normalize_utility(val):
+    u = re.sub(r'\s+', '', str(val or 'UNKNOWN').strip()).upper()
+    if u in ('UNKNOWN', ''):
+        return 'GARANTIA'
+    if u == 'BILLINGONLINE':
+        return 'PREPAYONLINE'
+    return u
+
+def send_email_report(tran_date, ipai_total, sandulela_total, variance, variances):
     print("Sending Email Notification...")
     msg = MIMEMultipart()
     msg['From'] = os.getenv('EMAIL_USER')
@@ -21,7 +47,7 @@ def send_email_report(tran_date, ipai_total, pes_total, variance, variances):
     <div style="font-family: Arial, sans-serif; color: #333;">
         <h2 style="color: #3182ce;">Recon Summary for {tran_date}</h2>
         <p><b>IPAI (Bank) Total:</b> R{ipai_total:.2f}</p>
-        <p><b>PES (Sales) Total:</b> R{pes_total:.2f}</p>
+        <p><b>Sandulela iPay.Recon Total:</b> R{sandulela_total:.2f}</p>
         <p><b>Final Variance:</b> <span style="color:{'red' if abs(variance) > 0.1 else 'green'}">R{variance:.2f}</span></p>
         <hr>
         <h3>Top Variances:</h3>
@@ -49,92 +75,97 @@ def get_attachments():
         mail.select("inbox")
         
         status, messages = mail.search(None, 'ALL')
-        ipai_bytes, pes_bytes = None, None
+        ipai_bytes, sandulela_bytes = None, None
         message_ids = messages[0].split()
         
-        print(f"Scanning the last 50 emails for the new IPAI and PES files...")
-        for num in reversed(message_ids[-50:]): 
+        print("Scanning the last 50 emails for the latest IPAI (.gz) and Sandulela iPay.Recon (.csv) files...")
+        for num in reversed(message_ids[-50:]):
             res, msg_data = mail.fetch(num, "(RFC822)")
             for response_part in msg_data:
                 if isinstance(response_part, tuple):
                     msg = email.message_from_bytes(response_part[1])
                     for part in msg.walk():
-                        if part.get_content_maintype() == 'multipart' or part.get('Content-Disposition') is None: 
+                        if part.get_content_maintype() == 'multipart' or part.get('Content-Disposition') is None:
                             continue
                         filename = part.get_filename()
-                        if not filename: continue
-                        fn = filename.lower()
+                        if not filename:
+                            continue
+                        fn = filename.lower().strip()
                         
-                        base_name, ext = os.path.splitext(fn)
-                        
-                        # 1. Lock in only the FIRST (newest latest) IPAI file found and ignore older copies
+                        # 1. Lock in the latest IPAI Utility file (.gz)
                         if fn.endswith('.gz') and 'ipai' in fn and 'markup_per_utility' in fn and not ipai_bytes:
                             print(f"✓ Found Latest IPAI Utility File: {filename}")
                             ipai_bytes = gzip.decompress(part.get_payload(decode=True))
                             
-                        # 2. Lock in only the FIRST (newest latest) PES file via flexible token check
-                        elif ext in ['.xls', '.xlsx'] and '7293' in base_name and 'pes' in base_name and 'transactions' in base_name and not pes_bytes:
-                            print(f"✓ Found Latest Daily PES File: {filename}")
-                            pes_bytes = part.get_payload(decode=True)
+                        # 2. Lock in the latest Sandulela iPay.Recon file (.csv)
+                        elif fn.startswith('ipay.recon.') and fn.endswith('.csv') and not sandulela_bytes:
+                            print(f"✓ Found Latest Sandulela iPay.Recon File: {filename}")
+                            sandulela_bytes = part.get_payload(decode=True)
             
-            # Stop parsing immediately once both targets are secured
-            if ipai_bytes and pes_bytes: break
+            if ipai_bytes and sandulela_bytes:
+                break
                 
-        return ipai_bytes, pes_bytes
+        return ipai_bytes, sandulela_bytes
     except Exception as e:
         print(f"Gmail Access Error: {e}")
         return None, None
 
 def run_recon():
-    ipai_raw, pes_raw = get_attachments()
-    if not ipai_raw or not pes_raw:
-        print("Required files still missing. Process execution stopped.")
+    ipai_raw, sandulela_raw = get_attachments()
+    if not ipai_raw or not sandulela_raw:
+        print("Required files missing (need both IPAI .gz and Sandulela IPay.Recon .csv). Process stopped.")
         return
 
-    # 1. PROCESS IPAI
+    # 1. PROCESS IPAI BANK FILE
     df_ipai = pd.read_csv(io.BytesIO(ipai_raw), header=None, names=range(50), on_bad_lines='skip', engine='python')
-    df_ipai = df_ipai[df_ipai[0] == 'IPAI']
+    df_ipai = df_ipai[df_ipai[0] == 'IPAI'].copy()
     raw_date = str(df_ipai.iloc[0, 8]).split('.')[0]
     tran_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
     
-    df_ipai[14] = df_ipai[14].astype(str).str.split('.').str[0].str.slice(0, 11)
-    df_ipai[19] = df_ipai[19].astype(str).str.strip()
+    df_ipai['meter_norm'] = df_ipai[14].apply(normalize_meter)
+    df_ipai['util_norm'] = df_ipai[19].apply(normalize_utility)
+    df_ipai['amt'] = pd.to_numeric(df_ipai[13], errors='coerce') / 100.0
+    df_ipai = df_ipai.dropna(subset=['amt'])
     
-    utility_totals = (df_ipai.groupby(19)[13].sum() / 100).to_dict()
-    meter_to_utility = df_ipai.set_index(14)[19].to_dict()
+    utility_totals = df_ipai.groupby('util_norm')['amt'].sum().to_dict()
+    meter_to_utility = df_ipai.set_index('meter_norm')['util_norm'].to_dict()
     
     ipai_tx = {}
-    for idx, row in df_ipai.iterrows():
-        m = str(row[14])
-        val = float(row[13]) / 100
-        if m not in ipai_tx: ipai_tx[m] = []
-        ipai_tx[m].append(val)
+    for _, row in df_ipai.iterrows():
+        m = row['meter_norm']
+        ipai_tx.setdefault(m, []).append(float(row['amt']))
 
-    # 2. PROCESS PES
-    df_pes = pd.read_excel(io.BytesIO(pes_raw))
-    mtr_col = next((c for c in df_pes.columns if 'meter' in str(c).lower()), df_pes.columns[0])
-    amt_col = next((c for c in df_pes.columns if 'amount' in str(c).lower() or 'total' in str(c).lower()), df_pes.columns[2])
+    # 2. PROCESS SANDULELA iPay.Recon CSV
+    df_sand = pd.read_csv(io.BytesIO(sandulela_raw), sep=';', dtype=str)
+    df_sand.columns = [str(c).strip() for c in df_sand.columns]
     
-    df_pes[amt_col] = pd.to_numeric(df_pes[amt_col], errors='coerce')
-    df_pes[mtr_col] = df_pes[mtr_col].astype(str).str.split('.').str[0].str.slice(0, 11)
-    df_pes = df_pes.dropna(subset=[amt_col])
+    # Exclude footer summary line ("Total Transactions: ...") and keep Successful rows
+    df_sand = df_sand[df_sand['Meter Number'].notna()].copy()
+    df_sand = df_sand[~df_sand['Provider'].astype(str).str.lower().str.startswith('total')].copy()
+    if 'Status' in df_sand.columns:
+        df_sand = df_sand[df_sand['Status'].astype(str).str.strip().str.lower().isin(['successful', '3'])].copy()
     
-    pes_tx = {}
-    for idx, row in df_pes.iterrows():
-        m = str(row[mtr_col])
-        val = float(row[amt_col])
-        if m not in pes_tx: pes_tx[m] = []
-        pes_tx[m].append(val)
+    df_sand['meter_norm'] = df_sand['Meter Number'].apply(normalize_meter)
+    df_sand['util_norm'] = df_sand['Utility'].apply(normalize_utility)
+    df_sand['amt'] = pd.to_numeric(df_sand['Amount'], errors='coerce')
+    df_sand = df_sand.dropna(subset=['amt'])
+    
+    sand_tx = {}
+    for _, row in df_sand.iterrows():
+        m = row['meter_norm']
+        sand_tx.setdefault(m, []).append(float(row['amt']))
+        if m not in meter_to_utility:
+            meter_to_utility[m] = row['util_norm']
 
     # 3. INSTANCE-BASED PAIR COMPILATION
-    all_meters = set(ipai_tx.keys()) | set(pes_tx.keys())
+    all_meters = set(ipai_tx.keys()) | set(sand_tx.keys())
     variances = []
-    t1 = sum([sum(l) for l in ipai_tx.values()])
-    t2 = sum([sum(l) for l in pes_tx.values()])
+    t1 = sum(sum(l) for l in ipai_tx.values())
+    t2 = sum(sum(l) for l in sand_tx.values())
     
     for m in all_meters:
         arr1 = ipai_tx.get(m, [])
-        arr2 = pes_tx.get(m, [])
+        arr2 = sand_tx.get(m, [])
         sum1 = sum(arr1)
         sum2 = sum(arr2)
         
@@ -147,17 +178,18 @@ def run_recon():
                 variances.append({'m': str(m), 'v1': v1, 'v2': v2, 'diff': v1 - v2, 'u': u_name})
             try:
                 requests.post(TRACKER_URL, json={"meter_number": str(m), "amount": sum1 - sum2, "tranDate": tran_date, "isRobotSync": True}, timeout=3)
-            except: pass
+            except Exception:
+                pass
 
-    # 4. SAVE HISTORIC SUMMARY
+    # 4. SAVE HISTORIC SUMMARY (DEDUPLICATING ROBOT RUNS FOR SAME DATE)
     new_run = {
-        "run_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 
-        "tran_date": tran_date, 
-        "ipai_total": t1, 
-        "pes_total": t2, 
-        "variance": t1 - t2, 
+        "run_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "tran_date": tran_date,
+        "ipai_total": t1,
+        "pes_total": t2,
+        "variance": t1 - t2,
         "utility_totals": utility_totals,
-        "items": variances, 
+        "items": variances,
         "source": "ROBOT"
     }
     
@@ -167,15 +199,16 @@ def run_recon():
         try:
             with open(h_file, 'r') as f:
                 all_h = json.load(f)
-        except:
+        except Exception:
             all_h = []
     
+    all_h = [r for r in all_h if not (r.get("tran_date") == tran_date and str(r.get("source", "")).upper() == "ROBOT")]
     all_h.insert(0, new_run)
     with open(h_file, 'w') as f:
-        json.dump(all_h[:91], f, indent=4) 
+        json.dump(all_h[:91], f, indent=4)
         
     send_email_report(tran_date, t1, t2, t1 - t2, variances)
-    print(f"Recon Successful. Record saved for {tran_date}")
+    print(f"Recon Successful. Record saved for {tran_date} (IPAI: R{t1:.2f}, Sandulela: R{t2:.2f}, Var: R{t1 - t2:.2f})")
 
 if __name__ == "__main__":
     run_recon()
