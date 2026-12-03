@@ -2,12 +2,12 @@ name: Daily ZAR Recon Automation
 
 on:
   schedule:
-    - cron: '17 06 * * *'
-  workflow_dispatch:
+    - cron: '17 06 * * *' # Runs at 06:17 AM UTC daily
+  workflow_dispatch: # Allows manual trigger from the Actions tab
 
 jobs:
   recon:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -35,4 +35,5 @@ jobs:
           git config --global user.email "bot@github.com"
           git add history_data.json
           git commit -m "Automated Recon Update: $(date)" || echo "No changes to commit"
+          git pull --rebase origin main
           git push origin main
