@@ -1,5 +1,20 @@
 [
     {
+        "run_time": "2026-12-04 06:48:33",
+        "tran_date": "2026-12-03",
+        "ipai_total": 24992.0,
+        "pes_total": 24992.0,
+        "variance": 0.0,
+        "utility_totals": {
+            "BILLSUREMETERING": 540.0,
+            "GARANTIA": 5755.0,
+            "PREPAYONLINE": 7910.0,
+            "SMARTPOWERSA": 10787.0
+        },
+        "items": [],
+        "source": "ROBOT"
+    },
+    {
         "run_time": "2026-12-03 07:10:46",
         "tran_date": "2026-12-02",
         "ipai_total": 40109.0,
@@ -1790,5 +1805,5 @@
             }
         ],
         "source": "ROBOT"
- }
+    }
 ]
